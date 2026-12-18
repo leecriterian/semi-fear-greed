@@ -317,17 +317,25 @@ def main():
     kr_sc = [P(km), inv(kv), P(kr)]
 
     log('2) 외국인 순매수')
-    fa, fb, fsrc = flows()
-    if kr_cut:
-        fa.pop(kr_cut, None)
-        fb.pop(kr_cut, None)
-    fd = sorted(d for d in fa if d in fb)
-    num = [fa[d][0] * fa[d][1] + fb[d][0] * fb[d][1] for d in fd]
-    den = [fa[d][2] * fa[d][1] + fb[d][2] * fb[d][1] for d in fd]
-    ratio = [None if i < 19 or sum(den[i - 19:i + 1]) <= 0 else sum(num[i - 19:i + 1]) / sum(den[i - 19:i + 1]) for i in range(len(fd))]
-    fsc = P(ratio)
-    flow = {d: (ratio[i], fsc[i]) for i, d in enumerate(fd)}
-    log(f'  {fsrc}: {len(fd)}일')
+    # 수급 자료를 못 받아도 미국판은 갱신하고, 한국판은 이전 값을 유지한다
+    try:
+        fa, fb, fsrc = flows()
+    except RuntimeError as e:
+        log(f'  {e} → 한국판은 이전 값 유지, 미국판만 갱신')
+        fa = fb = fsrc = None
+        failed.append('외국인 순매수')
+    flow = {}
+    if fa:
+        if kr_cut:
+            fa.pop(kr_cut, None)
+            fb.pop(kr_cut, None)
+        fd = sorted(d for d in fa if d in fb)
+        num = [fa[d][0] * fa[d][1] + fb[d][0] * fb[d][1] for d in fd]
+        den = [fa[d][2] * fa[d][1] + fb[d][2] * fb[d][1] for d in fd]
+        ratio = [None if i < 19 or sum(den[i - 19:i + 1]) <= 0 else sum(num[i - 19:i + 1]) / sum(den[i - 19:i + 1]) for i in range(len(fd))]
+        fsc = P(ratio)
+        flow = {d: (ratio[i], fsc[i]) for i, d in enumerate(fd)}
+        log(f'  {fsrc}: {len(fd)}일')
 
     # 최근 1년 행 만들기
     def window(ds):
@@ -343,17 +351,18 @@ def main():
             continue
         us_rows.append([ud[i], round(C[i], 1), round(lx['raw'], 2)] + [rnd(x) for x in sc])
     kr_rows = []
-    for i in window(kd):
+    for i in (window(kd) if fa else []):
         f = flow.get(kd[i])
         sc = [a[i] for a in kr_sc] + [f[1] if f else None]
         if None in sc:
             continue
         kr_rows.append([kd[i], B[i], D['005930.KS'][kd[i]]['raw'], D['000660.KS'][kd[i]]['raw']] + [rnd(x) for x in sc])
-    if len(us_rows) < 400 or len(kr_rows) < 400:
+    if len(us_rows) < 400 or (fa and len(kr_rows) < 400):
         sys.exit(f'행 수 부족: 미국 {len(us_rows)}, 한국 {len(kr_rows)}')
-    base = kr_rows[0][1]
-    for r in kr_rows:
-        r[1] = round(r[1] / base * 100, 1)
+    if kr_rows:
+        base = kr_rows[0][1]
+        for r in kr_rows:
+            r[1] = round(r[1] / base * 100, 1)
 
     def last2(m):
         k = sorted(m)
@@ -361,9 +370,9 @@ def main():
     ui, ki = len(ud) - 1, len(kd) - 1
     (x1, x0), (l1, l0), (a1, a0), (b1, b0) = last2(D['SOXX']), last2(D['SOXL']), last2(D['005930.KS']), last2(D['000660.KS'])
     k4 = lambda v: None if v is None else round(v, 4)
-    lf = flow.get(kr_rows[-1][0])
+    lf = flow.get(kr_rows[-1][0]) if kr_rows else None
     data = {
-        'asof': {'us': us_rows[-1][0], 'kr': kr_rows[-1][0]},
+        'asof': {'us': us_rows[-1][0], 'kr': kr_rows[-1][0] if kr_rows else ''},
         'keys': {'us': ['mom', 'str', 'brd', 'bet', 'vol', 'rel'], 'kr': ['mom', 'vol', 'rel', 'flow']},
         'us': us_rows, 'kr': kr_rows,
         'latest': {
@@ -379,6 +388,12 @@ def main():
         old = json.load(open(os.path.join(OUT, 'data.json'), encoding='utf-8'))
     except Exception:
         old = None
+    if not fa:
+        if not old or not old.get('kr'):
+            sys.exit('외국인 순매수 데이터를 받지 못했고 유지할 이전 한국판 값도 없어 중단')
+        data['kr'], data['asof']['kr'], data['latest']['kr'] = old['kr'], old['asof']['kr'], old['latest']['kr']
+        data['flow_source'] = old.get('flow_source')
+        log(f"  kr: 이전 값({old['asof']['kr']})을 유지")
     for mk in ('us', 'kr'):
         if not old or old.get('asof', {}).get(mk, '') <= data['asof'][mk] or not old.get(mk):
             continue
