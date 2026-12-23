@@ -1,48 +1,56 @@
-import json, re, time, urllib.request, datetime
-UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
-def g(url,h):
-    hd={'User-Agent':UA,'Accept':'application/json'}; hd.update(h)
-    with urllib.request.urlopen(urllib.request.Request(url,headers=hd),timeout=20) as r: return json.loads(r.read())
-num=lambda s: float(str(s).replace(',','').replace('+',''))
-nh={'Referer':'https://m.stock.naver.com/'}
-print('now', datetime.datetime.now(datetime.timezone.utc))
-for ps in (60,100,200):
-    try:
-        x=g(f'https://m.stock.naver.com/api/stock/005930/trend?pageSize={ps}',nh); print('pageSize',ps,len(x),x[0]['bizdate'],x[-1]['bizdate'])
-    except Exception as e: print('pageSize',ps,e)
-# bizdate paging
-NV={}; b=None; t=time.time()
-for p in range(25):
-    try: x=g('https://m.stock.naver.com/api/stock/005930/trend?pageSize=60'+(f'&bizdate={b}' if b else ''),nh)
-    except Exception as e: print('page',p,b,e); break
-    if not x: print('empty',p,b); break
-    print('page',p,'req',b,len(x),x[0]['bizdate'],x[-1]['bizdate'])
-    new=[r for r in x if r['bizdate'] not in NV]
-    for r in x: NV[r['bizdate']]=(num(r['foreignerPureBuyQuant']),num(r['closePrice']),num(r['accumulatedTradingVolume']),num(r['compareToPreviousClosePrice']))
-    if not new: break
-    b=x[-1]['bizdate']
-print('naver rows',len(NV),f'{time.time()-t:.1f}s')
-DM={}
-for p in range(1,13):
-    j=g(f'https://finance.daum.net/api/investor/days?symbolCode=A005930&page={p}&perPage=100&pagination=true',{'Referer':'https://finance.daum.net/quotes/A005930'})['data']
-    for r in j: DM[r['date'][:10].replace('-','')]=(r['foreignStraightPurchaseVolume'],r['tradePrice'],r['accTradeVolume'],r['changePrice']*(1 if r['change'] in('RISE','UPPER_LIMIT') else -1 if r['change'] in('FALL','LOWER_LIMIT') else 0))
-    if len(j)<100: break
-print('daum rows',len(DM))
-j=json.loads(urllib.request.urlopen(urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/005930.KS?range=5y&interval=1d',headers={'User-Agent':UA}),timeout=30).read())['chart']['result'][0]
-off=j['meta']['gmtoffset']; q=j['indicators']['quote'][0]
-YH={datetime.datetime.fromtimestamp(t+off,datetime.timezone.utc).strftime('%Y%m%d'):c for t,c in zip(j['timestamp'],q['close']) if c}
-ds=sorted(DM)
-same=diff=0; ex=[]; eq2=ne2=0
-for a,b in zip(ds,ds[1:]):
-    if a not in YH: continue
-    off_close=DM[b][1]-DM[b][3]
-    if abs(off_close-YH[a])<1: same+=1
-    else: diff+=1; ex.append((a,YH[a],off_close,DM[a][1]))
-    if abs(DM[a][1]-YH[a])<1: eq2+=1
-    else: ne2+=1
-print('야후 종가 = 다음날 기준가:',same,'불일치',diff,ex[-5:]); print('야후 종가 = 다음 tradePrice:',eq2,'불일치',ne2)
-fst=[a for a in ds if a in YH and abs(DM[a][1]-YH[a])>=1]; print('tradePrice 불일치 처음/끝',fst[:3],fst[-3:])
-c=sorted(set(DM)&set(NV)); print('daum/naver 공통',len(c),'외국인 수량 같음',sum(DM[d][0]==NV[d][0] for d in c)); print([(d,DM[d][0],NV[d][0]) for d in c[-5:]])
-for p in (1,2,10):
-    j=g(f'https://finance.daum.net/api/market_index/days?market=KOSPI&page={p}&perPage=100&pagination=true',{'Referer':'https://finance.daum.net/domestic/kospi'})['data']; print('daum kospi p',p,len(j),j[0]['date'],j[-1]['date'])
-x=g('https://m.stock.naver.com/api/index/KOSPI/price?pageSize=60&page=2',nh); print('naver kospi p2',len(x),x[0]['localTradedAt'],x[-1]['localTradedAt'])
+"""고친 코드 시험: 실제 자료를 한 번 받아 두고, 실패했던 상황을 재현해 결과를 비교한다."""
+import base64, datetime, gzip, importlib.util, json, os, shutil, sys, tempfile, time
+R=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def load(p,n):
+    sp=importlib.util.spec_from_file_location(n,p); m=importlib.util.module_from_spec(sp); sp.loader.exec_module(m); return m
+new=load(os.path.join(R,'scripts/build.py'),'bnew'); old=load(os.path.join(R,'t/build_old.py'),'bold')
+raw=new.get; cache={}
+def cached(url,headers=None,tries=4):
+    if url not in cache:
+        try: cache[url]=raw(url,headers,2)
+        except Exception as e: cache[url]=e
+    if isinstance(cache[url],Exception): raise RuntimeError(str(cache[url]))
+    return cache[url]
+KR=('005930.KS','000660.KS','%5EKS11')
+def scen(null_syms=(),drop_days=(),block=()):
+    def g(url,headers=None,tries=4):
+        if any(b in url for b in block): raise RuntimeError('차단 재현')
+        b=cached(url,headers,tries)
+        s=next((k for k in null_syms if '/chart/'+k+'?' in url),None)
+        if s:
+            j=json.loads(b); r=j['chart']['result'][0]; q=r['indicators']['quote'][0]; off=r['meta']['gmtoffset']
+            for i,t in enumerate(r['timestamp']):
+                if datetime.datetime.fromtimestamp(t+off,datetime.timezone.utc).date().isoformat() in drop_days: q['close'][i]=None
+            b=json.dumps(j).encode()
+        return b
+    return g
+def run(mod,g,seed):
+    tmp=tempfile.mkdtemp(); shutil.copy(seed,os.path.join(tmp,'data.json'))
+    mod.OUT=tmp; mod.ROOT=R; mod.get=g; mod.time=type('T',(),{'sleep':staticmethod(lambda s:None),'time':time.time})
+    logs=[]; mod.log=lambda *a: logs.append(' '.join(map(str,a)))
+    try: mod.main()
+    except SystemExit as e: logs.append(f'중단: {e}')
+    for l in logs:
+        if any(k in l for k in ('채움','채우지','실패','유지','중단','완료','제외','다르','달라','부족')): print('   ',l[:300])
+    return json.load(open(os.path.join(tmp,'data.json'),encoding='utf-8'))
+seed=os.path.join(R,'site/data.json')
+idx=lambda r:sum(r[4:])/len(r[4:])
+def brief(d): r=d['kr'][-1]; print('  →',d['asof'],'한국 행',len(d['kr']),r,'지수',round(idx(r),2),'최신값',d['latest']['kr'],d['flow_source'],d['failed'])
+def cmp(a,b,n):
+    A={r[0]:r for r in a['kr']}; B={r[0]:r for r in b['kr']}; c=sorted(set(A)&set(B))
+    dd=[abs(idx(A[d])-idx(B[d])) for d in c]; print(f'  비교({n}): 공통 {len(c)}일, 한쪽만 {len(set(A)^set(B))}일, 지수 차이 최대 {max(dd):.2f} 평균 {sum(dd)/len(dd):.3f}, 다른 날 {sum(x>0 for x in dd)}')
+print('now',datetime.datetime.now(datetime.timezone.utc))
+print('[1] 고친 코드, 지금 상태'); a=run(new,scen(),seed); brief(a)
+last=a['asof']['kr']
+print('[2] 옛 코드, 지금 상태'); o=run(old,scen(),seed); brief(o)
+print('[3] 자정 이후 재현: 세 종목 모두',last,'일봉 없음 / 옛 코드'); brief(run(old,scen(KR,(last,)),seed))
+print('[4] 같은 상황 / 고친 코드'); b=run(new,scen(KR,(last,)),seed); brief(b); cmp(a,b,'정상 대비')
+print('[5] Daum 전체 차단 / 옛 코드'); brief(run(old,scen(block=('daum.net',)),seed))
+print('[6] Daum 전체 차단 / 고친 코드'); c=run(new,scen(block=('daum.net',)),seed); brief(c); cmp(a,c,'네이버 대 Daum')
+print('[7] Daum·네이버 모두 차단 / 고친 코드'); brief(run(new,scen(block=('daum.net','naver.com')),seed))
+print('[8] 중간 날짜(12-17) 코스피만 비어 있음 / 옛 코드·고친 코드')
+x=run(old,scen(('%5EKS11',),('2026-12-17',)),seed); print('   옛: 12-17 있음?', any(r[0]=='2026-12-17' for r in x['kr']), len(x['kr']))
+x=run(new,scen(('%5EKS11',),('2026-12-17',)),seed); print('   새: 12-17 있음?', any(r[0]=='2026-12-17' for r in x['kr']), len(x['kr'])); cmp(a,x,'정상 대비')
+S=json.load(open(seed,encoding='utf-8')); cmp(a,S,'지금 공개본 대비')
+U={r[0]:r for r in S['us']}; print('  미국 공통일 불일치', sum(U[r[0]][3:]!=r[3:] for r in a['us'] if r[0] in U), a['asof']['us'])
+print('B64',base64.b64encode(gzip.compress(json.dumps(a,ensure_ascii=False).encode())).decode())

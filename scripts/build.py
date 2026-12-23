@@ -3,7 +3,8 @@
 데이터를 받아 지표별 점수와 지수를 계산하고 site/index.html, site/data.json을 만든다.
 - 가격·거래량: Yahoo Finance
 - 미국 구성종목: iShares SOXX 보유종목(실패 시 아래 기본 목록)
-- 외국인 순매수: Daum 금융(실패 시 네이버 금융)
+- 외국인 순매수: Daum 금융(실패 시 네이버 증권)
+- 코스피 종가 보충: Daum 금융(실패 시 네이버 증권)
 점수 = 최근 252거래일 중 오늘 값의 백분위. 변동성은 100에서 뺀다. 지수 = 지표 점수 평균.
 """
 import csv, datetime, io, json, math, os, re, sys, time, urllib.parse, urllib.request
@@ -56,6 +57,8 @@ def yahoo(sym):
                     continue
                 d = datetime.datetime.fromtimestamp(t + off, datetime.timezone.utc).date().isoformat()
                 m[d] = {'c': adj[i], 'raw': qt['close'][i], 'v': qt['volume'][i] or 0}
+            if sym in KR_SYMS:
+                fill_last_close(sym, m, res['meta'])
             splits = list(KNOWN_SPLITS.get(sym, []))
             for ev in ((res.get('events') or {}).get('splits') or {}).values():
                 d = datetime.datetime.fromtimestamp(ev['date'] + off, datetime.timezone.utc).date().isoformat()
@@ -65,6 +68,22 @@ def yahoo(sym):
         except Exception as e:
             last = e
     raise RuntimeError(f'{sym}: {last}')
+
+
+def fill_last_close(sym, m, meta):
+    """일봉이 비어 있으면 같은 응답의 '마지막 정규장 가격'으로 채운다.
+
+    Yahoo는 한국시간 자정부터 아침까지 직전 거래일의 한국 일봉을 빈칸으로 준다.
+    정규장이 끝난 뒤(15:30 이후)에 찍힌 가격만 종가로 인정한다.
+    """
+    px, t = meta.get('regularMarketPrice'), meta.get('regularMarketTime')
+    if not px or not t:
+        return
+    at = datetime.datetime.fromtimestamp(t, KST)
+    d = at.date().isoformat()
+    if d not in m and at.time() >= datetime.time(15, 30):
+        m[d] = {'c': px, 'raw': px, 'v': meta.get('regularMarketVolume') or 0}
+        log(f'  {sym}: {d} 일봉이 비어 마지막 정규장 가격 {px:g}로 채움')
 
 
 def fix_splits(sym, m, splits):
@@ -141,27 +160,71 @@ def flows_daum(code):
     return {x['date'][:10]: (x['foreignStraightPurchaseVolume'], x['tradePrice'], x['accTradeVolume']) for x in out}
 
 
+def num(s):
+    return float(str(s).replace(',', '').replace('+', ''))
+
+
 def flows_naver(code):
-    out = {}
-    for p in range(1, 60):
-        html = get(f'https://finance.naver.com/item/frgn.naver?code={code}&page={p}',
-                   {'Referer': 'https://finance.naver.com/'}).decode('euc-kr', 'replace')
-        rows = re.findall(r'<tr[^>]*onMouseOver[^>]*>(.*?)</tr>', html, re.S)
-        got = 0
+    """네이버 증권 모바일 API. 한 번에 60일씩, 직전 응답의 마지막 날짜를 넘겨 과거로 간다."""
+    out, before = {}, ''
+    for _ in range(15):
+        rows = json.loads(get(f'https://m.stock.naver.com/api/stock/{code}/trend?pageSize=60' + (f'&bizdate={before}' if before else ''),
+                              {'Referer': 'https://m.stock.naver.com/', 'Accept': 'application/json'}))
         for r in rows:
-            cells = [re.sub(r'<[^>]+>|\s', '', c) for c in re.findall(r'<td[^>]*>(.*?)</td>', r, re.S)]
-            if len(cells) < 7 or not re.match(r'\d{4}\.\d{2}\.\d{2}', cells[0]):
-                continue
-            n = lambda s: int(re.sub(r'[^\d\-]', '', s.replace('+', '')) or 0)
-            out[cells[0].replace('.', '-')] = (n(cells[6]), n(cells[1]), n(cells[4]))
-            got += 1
-        if got == 0 or len(out) >= 1100:
+            d = r['bizdate']
+            out[f'{d[:4]}-{d[4:6]}-{d[6:]}'] = (num(r['foreignerPureBuyQuant']), num(r['closePrice']), num(r['accumulatedTradingVolume']))
+        if len(rows) < 60 or rows[-1]['bizdate'] == before:
             break
+        before = rows[-1]['bizdate']
     return out
 
 
+def kospi_daum():
+    j = json.loads(get('https://finance.daum.net/api/market_index/days?market=KOSPI&page=1&perPage=100&pagination=true',
+                       {'Referer': 'https://finance.daum.net/domestic/kospi', 'Accept': 'application/json'}, tries=2))
+    return {x['date'][:10]: float(x['tradePrice']) for x in j['data']}
+
+
+def kospi_naver():
+    j = json.loads(get('https://m.stock.naver.com/api/index/KOSPI/price?pageSize=60&page=1',
+                       {'Referer': 'https://m.stock.naver.com/', 'Accept': 'application/json'}, tries=2))
+    return {x['localTradedAt'][:10]: num(x['closePrice']) for x in j}
+
+
+def fill_kospi(D):
+    """Yahoo에 두 종목 일봉은 있는데 코스피만 빈 날을 다른 출처의 지수 종가로 채운다.
+
+    Yahoo는 다음 날 오후까지도 코스피 일봉을 비워 둘 때가 있어 그날 한국판 전체가 빠졌다.
+    종목 종가는 출처마다 시간외 체결가가 섞여 다르므로 채우지 않는다.
+    """
+    ks = D['^KS11']
+    miss = [d for d in sorted(D['005930.KS'])[-60:] if d in D['000660.KS'] and d not in ks]
+    if not miss:
+        return
+    for name, fn in (('Daum 금융', kospi_daum), ('네이버 증권', kospi_naver)):
+        try:
+            src = fn()
+        except Exception as e:
+            log(f'  코스피 {name} 실패:', e)
+            continue
+        # 오늘 값은 장중이라 출처마다 다를 수 있으므로 지난 날짜로만 대조한다
+        same = [d for d in sorted(ks)[-20:-1] if d in src]
+        if len(same) < 10 or any(abs(src[d] / ks[d]['raw'] - 1) > 0.001 for d in same):
+            log(f'  코스피 {name}: Yahoo와 겹치는 날의 값이 달라 쓰지 않음')
+            continue
+        got = [d for d in miss if d in src]
+        for d in got:
+            ks[d] = {'c': src[d], 'raw': src[d], 'v': 0}
+        miss = [d for d in miss if d not in ks]
+        if got:
+            log(f'  ^KS11: 빈 날을 {name}으로 채움 {got}')
+        if not miss:
+            return
+    log(f'  ^KS11: 채우지 못한 날 {miss}')
+
+
 def flows():
-    for name, fn in (('Daum 금융', flows_daum), ('네이버 금융', flows_naver)):
+    for name, fn in (('Daum 금융', flows_daum), ('네이버 증권', flows_naver)):
         try:
             a, b = fn('005930'), fn('000660')
             if len(a) > 300 and len(b) > 300:
@@ -258,6 +321,7 @@ def main():
     for need in ['SOXX', 'SPY', 'SOXL', 'SOXS', '005930.KS', '000660.KS', '^KS11']:
         if not D[need]:
             sys.exit(f'필수 데이터 {need}를 받지 못해 중단')
+    fill_kospi(D)
     check_jumps(D)
 
     for s in ('SOXX', '005930.KS', '^KS11'):
@@ -367,8 +431,11 @@ def main():
     def last2(m):
         k = sorted(m)
         return m[k[-1]]['raw'], m[k[-2]]['raw']
-    ui, ki = len(ud) - 1, len(kd) - 1
-    (x1, x0), (l1, l0), (a1, a0), (b1, b0) = last2(D['SOXX']), last2(D['SOXL']), last2(D['005930.KS']), last2(D['000660.KS'])
+    ui = len(ud) - 1
+    (x1, x0), (l1, l0) = last2(D['SOXX']), last2(D['SOXL'])
+    # 외국인 수급이 아직 안 나온 날은 지수가 전날 기준이므로, 함께 보여 주는 값도 같은 날로 맞춘다
+    ki = kd.index(kr_rows[-1][0]) if kr_rows else len(kd) - 1
+    (a1, a0), (b1, b0) = [(D[s][kd[ki]]['raw'], D[s][kd[ki - 1]]['raw']) for s in ('005930.KS', '000660.KS')]
     k4 = lambda v: None if v is None else round(v, 4)
     lf = flow.get(kr_rows[-1][0]) if kr_rows else None
     data = {
